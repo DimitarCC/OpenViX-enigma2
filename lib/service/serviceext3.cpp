@@ -498,7 +498,7 @@ size_t fragmentItemEnd(const std::string &s, size_t i)
 	return std::string::npos;
 }
 
-void parsePath(const std::string &path, std::string &url, std::string &useragent, std::string &headers, std::vector<std::string> *playerArgs = NULL)
+static void parseAddress(const std::string &path, std::string &url, std::string &useragent, std::string &headers, std::vector<std::string> *playerArgs)
 {
 	useragent = "Enigma2 Mediaplayer";
 	if (eConfigManager::getConfigBoolValue("config.mediaplayer.useAlternateUserAgent"))
@@ -547,6 +547,54 @@ void parsePath(const std::string &path, std::string &url, std::string &useragent
 		else
 			headers += name + ": " + value + "\r\n"; /* the form ffmpeg and exteplayer3 take */
 	}
+}
+
+/* takes "&<name>=<value>" out of the url (not out of what follows "&suburi=") */
+static bool takeUrlParam(std::string &path, const char *name, std::string &value)
+{
+	const std::string key = std::string("&") + name + "=";
+	const size_t pos = path.find(key);
+	if (pos == std::string::npos || pos > path.find("&suburi="))
+		return false;
+	const size_t start = pos + key.size();
+	const size_t end = path.find_first_of("&#", start);
+	value = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+	path.erase(pos, end == std::string::npos ? std::string::npos : end - pos);
+	return true;
+}
+
+/* parseAddress() and the "&e2...=" parameters eServiceMP3 takes, which are for the player and never for the server:
+ * e2startoffset (pts to start at), e2audiotrack and e2subtitletrack (index, -1 none) and e2clearkeys.
+ * subtitle is left as it is when the url does not name one. */
+void parsePath(const std::string &path, std::string &url, std::string &useragent, std::string &headers, std::vector<std::string> *playerArgs = NULL, int *subtitle = NULL)
+{
+	std::string rest = path, start, audio, sub, keys;
+	takeUrlParam(rest, "e2startoffset", start);
+	takeUrlParam(rest, "e2audiotrack", audio);
+	if (takeUrlParam(rest, "e2subtitletrack", sub) && subtitle)
+		*subtitle = std::max(atoi(sub.c_str()), -1);
+	takeUrlParam(rest, "e2clearkeys", keys);
+	parseAddress(rest, url, useragent, headers, playerArgs);
+	if (!playerArgs)
+		return;
+	const long long ms = atoll(start.c_str()) / 90;
+	if (ms > 0)
+	{
+		/* not std::to_string(double): the decimal point of the player is "." whatever the locale says */
+		char seconds[32];
+		snprintf(seconds, sizeof(seconds), "%lld.%03lld", ms / 1000, ms % 1000);
+		playerArgs->push_back("--start");
+		playerArgs->push_back(seconds);
+	}
+	/* sapp_audio_id comes first */
+	if (!audio.empty() && atoi(audio.c_str()) >= 0 && !playerArg(*playerArgs, "-t"))
+	{
+		playerArgs->push_back("-t");
+		playerArgs->push_back(std::to_string(atoi(audio.c_str())));
+	}
+	std::string decoded;
+	if (!keys.empty() && percentDecode(keys, decoded))
+		clearKeysToArgs(decoded, *playerArgs);
 }
 
 bool validUtf8(const std::string &s)
@@ -636,7 +684,7 @@ bool shareable(const std::string &path)
 	std::string url, ua, headers;
 	std::vector<std::string> playerArgs;
 	parsePath(path, url, ua, headers, &playerArgs);
-	if (playerArgs.size() > (playerArg(playerArgs, "-t") ? 2 : 0))
+	if (playerArgs.size() > (playerArg(playerArgs, "-t") ? 2 : 0) + (playerArg(playerArgs, "--start") ? 2 : 0))
 		return false; /* keys and representations are DASH */
 	/* HLS: a recording that started first hands on what it writes */
 	return extensionOf(url) != "mpd";
@@ -1127,7 +1175,7 @@ eServiceExt3::eServiceExt3(const eServiceReference &ref)
 	  m_started(false), m_playing(false), m_paused(false), m_stopped(false), m_eof_sent(false),
 	  m_wind(0), m_wind_jumps(false), m_trick_ok(false), m_avplay(false), m_slow(0),
 	  m_width(-1), m_height(-1), m_framerate(-1), m_progressive(-1), m_gamma(-1), m_osd_gamma_set(false), m_pip_decoder(-1), m_length_ms(0), m_pos_ms(0), m_pos_stamp_us(0), m_pos_valid(false), m_tick(0),
-	  m_audio_current_id(-1), m_audio_pending_id(-1), m_audio_pending_until_us(0), m_br_v_prev(-1), m_br_a_prev(-1), m_br_prev_us(0), m_br_video_kbps(-1), m_br_audio_kbps(-1), m_stored_audio(-1), m_audio_restored(false), m_subs_ready(false), m_sub_current(-1), m_sub_cached(-1), m_subtitle_widget(NULL), m_text_shown_start(-1),
+	  m_audio_current_id(-1), m_audio_pending_id(-1), m_audio_pending_until_us(0), m_br_v_prev(-1), m_br_a_prev(-1), m_br_prev_us(0), m_br_video_kbps(-1), m_br_audio_kbps(-1), m_stored_audio(-1), m_audio_restored(false), m_subs_ready(false), m_sub_current(-1), m_sub_cached(-1), m_url_subtitle(-2), m_resume_pending(false), m_subtitle_widget(NULL), m_text_shown_start(-1),
 	  m_ac3_delay(0), m_pcm_delay(0), m_cuesheet_changed(false), m_audio_channel(STEREO), m_buffer_percent(-1),
 	  m_buffering(false), m_play_started(false), m_buffer_pos_ms(-1), m_buffer_since_us(0), m_buffer_event_us(0)
 {
@@ -1148,6 +1196,10 @@ eServiceExt3::eServiceExt3(const eServiceReference &ref)
 				break;
 			}
 	}
+	/* a subtitle track given with the url comes before the remembered one */
+	if (m_url_subtitle >= -1)
+		m_sub_cached = m_url_subtitle;
+	m_resume_pending = playerArg(m_player_args, "--start") != NULL;
 
 	m_launch_us = 0;
 	m_restart_timer = eTimer::create(eApp);
@@ -1256,7 +1308,7 @@ void eServiceExt3::setPath(const std::string &path)
 	size_t pos = path.find("&suburi=");
 	if (pos != std::string::npos)
 		m_suburi = path.substr(pos + 8);
-	parsePath(path, m_url, m_useragent, m_headers, &m_player_args);
+	parsePath(path, m_url, m_useragent, m_headers, &m_player_args, &m_url_subtitle);
 }
 
 /* resolve://: the player starts when the script has given the address (resolved) */
@@ -2199,6 +2251,12 @@ void eServiceExt3::handleLine(const std::string &line)
 		/* lms: how far the stream has been read */
 		if (!m_wind)
 			updateBuffer(m_pos_ms, v.get("lms") ? (int)(v.getNum("lms") - v.getNum("ms")) : -1);
+		/* started with e2startoffset: 0 until the decoder has a picture from there */
+		if (m_resume_pending && m_pos_ms > 0)
+		{
+			m_resume_pending = false;
+			emit(evResumed);
+		}
 	}
 	else if (key == "stall")
 	{

@@ -1006,10 +1006,11 @@ public:
 		evUpdateIDv3Cover,
 		evGstreamerStart,
 
-		/* eServiceMP3 only: fired once a pending start-position resume seek
-		 * (an "&e2startoffset=" URL parameter - see eServiceMP3's
-		 * constructor) has actually been applied and playback is running
-		 * from it, not merely requested. */
+		/* eServiceMP3 and eServiceExt3 (FFPlayer) only: fired once a pending
+		 * start-position resume (an "&e2startoffset=" URL parameter - see
+		 * eServiceMP3's constructor and parsePath() in serviceext3.cpp) has
+		 * actually been applied and playback is running from it, not merely
+		 * requested. */
 		evResumed,
 
 		/* eServiceMP3 only: fired once, the first time this playback

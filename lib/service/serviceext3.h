@@ -392,6 +392,8 @@ private:
 	std::vector<SubStream> m_external_subs;
 	int m_sub_current; /* index in m_subs, -1 off */
 	int m_sub_cached;
+	int m_url_subtitle; /* "&e2subtitletrack=" of the url, -1 none, -2 not given */
+	bool m_resume_pending; /* evResumed is still to be sent for "&e2startoffset=" */
 	iSubtitleUser *m_subtitle_widget;
 	std::multimap<int, TextPage> m_text_pages; /* by end_ms */
 	int m_text_shown_start;
