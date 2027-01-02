@@ -556,58 +556,50 @@ static int savePNGto(FILE *fp, gPixmap *pixmap)
 	return 0;
 }
 
+// Upper limit for each side of a rasterised SVG.
+static const int svgMaxSize = 8192;
+
+// PixmapCache key of one rendering of an SVG. Every parameter which changes the result has to be part of it.
+static std::string svgCacheKey(const char *filename, int width, int height, float scale, int keepAspect, int align)
+{
+	char params[64];
+	snprintf(params, sizeof(params), "#%dx%d,%g,%d,%d", width, height, (double)scale, keepAspect, align);
+	return std::string(filename) + params;
+}
+
 int loadSVG(ePtr<gPixmap> &result, const char *filename, int cached, int width, int height, float scale, int keepAspect, int align)
 {
 	result = nullptr;
-	int size = 0;
 
-	if (height > 0)
-		size = height;
-	else if (scale > 0)
-		size = (int)(scale * 10);
-
-	char cachefile[strlen(filename) + 10];
-	sprintf(cachefile, "%s%d", filename, size);
+	const std::string key = svgCacheKey(filename, width, height, scale, keepAspect, align);
 
 	// See PixmapCache::Get()'s comment: `filename` (the real, on-disk path)
-	// must be passed for the staleness stat() to actually work - `cachefile`
+	// must be passed for the staleness stat() to actually work - `key`
 	// is only the lookup key, distinguishing this size/scale's rendering of
 	// this SVG from any other cached for the same file.
-	if (cached && (result = PixmapCache::Get(filename, cachefile)))
+	if (cached && (result = PixmapCache::Get(filename, key.c_str())))
 		return 0;
 
-	NSVGimage *image = nullptr;
-	NSVGrasterizer *rast = nullptr;
+	NSVGimage *image = nsvgParseFromFile(filename, "px", 96.0);
+	if (image == nullptr)
+		return 0;
+
+	if (!(image->width > 0 && image->height > 0))
+	{
+		eDebug("[ePNG] loadSVG %s has no size", filename);
+		nsvgDelete(image);
+		return 0;
+	}
+
 	double xscale = 1.0;
 	double yscale = 1.0;
 	double tx = 0.0;
 	double ty = 0.0;
 
-	image = nsvgParseFromFile(filename, "px", 96.0);
-	if (image == nullptr)
-		return 0;
-
-	rast = nsvgCreateRasterizer();
-	if (rast == nullptr)
-	{
-		nsvgDelete(image);
-		return 0;
-	}
-
 	if (width > 0 && height > 0 && keepAspect) {
-		double sourceWidth = image->width;
-		double sourceHeight = image->height;
-		double widthScale = 0, heightScale = 0;
-		if (sourceWidth > 0)
-			widthScale = (double)width / sourceWidth;
-		if (sourceHeight > 0)
-			heightScale = (double)height / sourceHeight;
-
-		double scale = std::min(widthScale, heightScale);
-		yscale = scale;
-		xscale = scale;
+		xscale = yscale = std::min((double)width / image->width, (double)height / image->height);
 		int new_width = (int)(image->width * xscale);
-		int new_height = (int)(image->height * scale);
+		int new_height = (int)(image->height * yscale);
 		if (align == 2) tx = width - new_width; // Right alignment
 		else if (align == 4) tx = (int)(((double)(width - new_width))/2); // Center alignment
 		ty = (int)(((double)(height - new_height))/2);
@@ -643,20 +635,28 @@ int loadSVG(ePtr<gPixmap> &result, const char *filename, int cached, int width, 
 		}
 	}
 
-	result = new gPixmap(width, height, 32, cached ? PixmapCache::PixmapDisposed : NULL, -1);
-	if (result == nullptr)
+	NSVGrasterizer *rast = nullptr;
+	if (width > 0 && height > 0 && width <= svgMaxSize && height <= svgMaxSize)
+		rast = nsvgCreateRasterizer();
+	if (rast == nullptr)
 	{
-		nsvgDeleteRasterizer(rast);
+		eDebug("[ePNG] loadSVG %s cannot render %dx%d", filename, width, height);
 		nsvgDelete(image);
 		return 0;
 	}
 
-	eDebug("[ePNG] loadSVG %s %dx%d from %dx%d", filename, width, height, (int)image->width, (int)image->height);
-	// Rasterizes SVG image, returns RGBA image (non-premultiplied alpha)
-	nsvgRasterizeFull(rast, image, tx, ty, xscale, yscale, (unsigned char*)result->surface->data, width, height, width * 4, 1);
+	result = new gPixmap(width, height, 32, cached ? PixmapCache::PixmapDisposed : NULL, -1);
+	if (result && result->surface && result->surface->data)
+	{
+		eDebug("[ePNG] loadSVG %s %dx%d from %dx%d", filename, width, height, (int)image->width, (int)image->height);
+		// Rasterizes SVG image, returns RGBA image (non-premultiplied alpha)
+		nsvgRasterizeFull(rast, image, tx, ty, xscale, yscale, (unsigned char*)result->surface->data, width, height, result->surface->stride, 1);
 
-	if (cached)
-		PixmapCache::Set(filename, result, cachefile);
+		if (cached)
+			PixmapCache::Set(filename, result, key.c_str());
+	}
+	else
+		result = nullptr;
 
 	nsvgDeleteRasterizer(rast);
 	nsvgDelete(image);
@@ -668,33 +668,25 @@ int loadSVG(ePtr<gPixmap> &result, const char *filename, int cached, int width, 
 // PixmapCache (neither is thread-safe). Same scaling as loadSVG with only a width given. Used by the picon read-ahead worker.
 bool svgRasterizeToBuffer(const char *filename, int width, std::vector<unsigned char> &buf, int &w, int &h)
 {
-	if (width <= 0)
+	if (width <= 0 || width > svgMaxSize)
 		return false;
 	NSVGimage *image = nsvgParseFromFile(filename, "px", 96.0);
 	if (image == nullptr)
 		return false;
 	NSVGrasterizer *rast = nsvgCreateRasterizer();
-	if (rast == nullptr || image->width <= 0)
-	{
-		if (rast)
-			nsvgDeleteRasterizer(rast);
-		nsvgDelete(image);
-		return false;
-	}
-	const double xscale = (double)width / image->width;
+	const double xscale = image->width > 0 ? (double)width / image->width : 0;
 	w = width;
-	h = (int)(image->height * xscale);
-	if (h <= 0)
+	h = (int)std::min(image->height * xscale, (double)svgMaxSize + 1);
+	const bool ok = rast != nullptr && h > 0 && h <= svgMaxSize;
+	if (ok)
 	{
-		nsvgDeleteRasterizer(rast);
-		nsvgDelete(image);
-		return false;
+		buf.assign((size_t)w * h * 4, 0);
+		nsvgRasterizeFull(rast, image, 0.0, 0.0, xscale, xscale, buf.data(), w, h, w * 4, 1);
 	}
-	buf.assign((size_t)w * h * 4, 0);
-	nsvgRasterizeFull(rast, image, 0.0, 0.0, xscale, xscale, buf.data(), w, h, w * 4, 1);
-	nsvgDeleteRasterizer(rast);
+	if (rast)
+		nsvgDeleteRasterizer(rast);
 	nsvgDelete(image);
-	return true;
+	return ok;
 }
 
 // Main-thread half: wrap a buffer from svgRasterizeToBuffer() in a gPixmap registered in PixmapCache under the key loadSVG()
@@ -702,17 +694,16 @@ bool svgRasterizeToBuffer(const char *filename, int width, std::vector<unsigned 
 // only holds it weakly).
 ePtr<gPixmap> svgBufferToCachedPixmap(const char *filename, const std::vector<unsigned char> &buf, int w, int h)
 {
-	char cachefile[strlen(filename) + 10];
-	sprintf(cachefile, "%s%d", filename, 0);
+	const std::string key = svgCacheKey(filename, w, 0, 0, 0, 0);
 	ePtr<gPixmap> result;
-	if ((result = PixmapCache::Get(filename, cachefile))) // the paint path was faster and loaded it synchronously
+	if ((result = PixmapCache::Get(filename, key.c_str()))) // the paint path was faster and loaded it synchronously
 		return result;
 	result = new gPixmap(w, h, 32, PixmapCache::PixmapDisposed, -1);
 	if (result == nullptr || !result->surface)
 		return nullptr;
 	for (int y = 0; y < h; ++y)
 		memcpy((unsigned char*)result->surface->data + (size_t)y * result->surface->stride, buf.data() + (size_t)y * w * 4, (size_t)w * 4);
-	PixmapCache::Set(filename, result, cachefile);
+	PixmapCache::Set(filename, result, key.c_str());
 	return result;
 }
 

@@ -17,9 +17,31 @@ extern "C" {
 
 #include <webp/decode.h>
 
-#define NANOSVG_ALL_COLOR_KEYWORDS
 #define NANOSVG_IMPLEMENTATION
 #include <nanosvg.h>
+
+// Decoder for PNG images embedded in SVG files, returns malloc'ed RGBA pixels.
+static unsigned char* svgDecodePNG(const unsigned char* data, size_t size, int* width, int* height)
+{
+	png_image png = {};
+	png.version = PNG_IMAGE_VERSION;
+	if (!png_image_begin_read_from_memory(&png, data, size))
+		return nullptr;
+	png.format = PNG_FORMAT_RGBA;
+	unsigned char* pixels = nullptr;
+	if (png.width <= 4096 && png.height <= 4096)
+		pixels = (unsigned char*)malloc(PNG_IMAGE_SIZE(png));
+	if (pixels == nullptr || !png_image_finish_read(&png, nullptr, pixels, 0, nullptr))
+	{
+		png_image_free(&png);
+		free(pixels);
+		return nullptr;
+	}
+	*width = png.width;
+	*height = png.height;
+	return pixels;
+}
+#define NSVG_DECODE_PNG svgDecodePNG
 #define NANOSVGRAST_IMPLEMENTATION
 #include <nanosvgrast.h>
 
@@ -829,6 +851,13 @@ static void svg_load(Cfilepara* filepara, bool forceRGB = false)
 		return;
 	}
 
+	if (!(image->width > 0 && image->height > 0))
+	{
+		nsvgDeleteRasterizer(rast);
+		nsvgDelete(image);
+		return;
+	}
+
 	xscale = ((double) filepara->max_x) / image->width;
 	yscale = ((double) filepara->max_y) / image->height;
 	scale =  xscale > yscale ? yscale : xscale;
@@ -836,7 +865,8 @@ static void svg_load(Cfilepara* filepara, bool forceRGB = false)
 	w = image->width*scale;
 	h = image->height*scale;
 
-	pic_buffer = (unsigned char*)malloc(w*h*4);
+	if (w > 0 && h > 0)
+		pic_buffer = (unsigned char*)malloc(w*h*4);
 	if (pic_buffer == nullptr)
 	{
 		nsvgDeleteRasterizer(rast);

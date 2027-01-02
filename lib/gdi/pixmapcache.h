@@ -21,7 +21,7 @@ public:
 	// PNG/JPEG case, where one file only ever needs one cached rendering).
 	// SVG rasterization varies by requested size/scale, so multiple distinct
 	// cached pixmaps can exist for the same on-disk file - loadSVG() (epng.cpp)
-	// synthesizes a separate `cachefile` key (filename+size) for exactly this,
+	// synthesizes a separate key (filename + render parameters) for exactly this,
 	// but MUST pass the real filename here too, or the stat() below always
 	// fails (no file named e.g. "foo.svg15" exists) and Set() silently never
 	// actually inserts anything - see the incident this fixed: every
