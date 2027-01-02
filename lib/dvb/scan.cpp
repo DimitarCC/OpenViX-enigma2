@@ -134,6 +134,8 @@ bool eDVBScan::startT2MIDetection()
 	eDVBFrontendParametersSatellite parm;
 	if (!m_ch_current || m_ch_current->getDVBS(parm))
 		return false;
+	if (parm.system != eDVBFrontendParametersSatellite::System_DVB_S2)
+		return false;
 	if (parm.t2mi_plp_id != (int)eDVBFrontendParametersSatellite::No_T2MI_PLP_Id)
 		return false;
 	if (!m_find_streams || !eConfigManager::getConfigBoolValue("config.misc.scan_detect_streams"))
